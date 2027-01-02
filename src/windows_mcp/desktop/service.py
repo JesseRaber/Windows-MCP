@@ -38,7 +38,6 @@ from windows_mcp.desktop.control_context import current_request_closed, get_step
 from windows_mcp.desktop import flash_overlay
 from windows_mcp.desktop import window_capture
 from windows_mcp.desktop import window_list as win32_windows
-from windows_mcp.infrastructure import safe_get
 from windows_mcp.desktop import control_overlay
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -46,7 +45,6 @@ from dataclasses import replace
 from itertools import pairwise
 from locale import getpreferredencoding
 from typing import Literal
-from markdownify import MarkdownConverter
 from rapidfuzz import fuzz, process
 from rapidfuzz.utils import default_process
 from threading import RLock
@@ -60,7 +58,6 @@ import win32process
 import win32api
 import win32gui
 import win32con
-import requests
 import logging
 import random
 import ctypes
@@ -303,6 +300,23 @@ def _send_shortcut_vk(vk: int, down: bool) -> None:
         )
 
 
+def _same_window_process(window: Window) -> bool:
+    try:
+        return bool(window.process_id) and (
+            win32process.GetWindowThreadProcessId(window.handle)[1] == window.process_id
+        )
+    except win32gui.error:
+        return False
+
+
+def _excluded_window_process(handle: int) -> bool:
+    excluded = _excluded_process_names()
+    if not handle or not excluded:
+        return False
+    name = _window_process_name(handle)
+    return bool(name and name.casefold() in excluded)
+
+
 def _snapshot_profile_enabled() -> bool:
     value = os.getenv("WINDOWS_MCP_PROFILE_SNAPSHOT", "")
     return value.strip().lower() in {"1", "true", "yes", "on"}
@@ -327,33 +341,23 @@ def _escape_text_for_sendkeys(text: str) -> str:
     return "".join(result)
 
 
-# A data: URL. The part before the comma names the type, as in "data:image/png;base64".
-_DATA_URL = re.compile(r"^\s*(data:[^,]{0,100}).*", re.IGNORECASE | re.DOTALL)
+def __getattr__(name: str):
+    # Keep the former module attributes available without eager Scrape imports.
+    if name in {"requests", "safe_get"}:
+        from windows_mcp.infrastructure import security
 
-# A link's data can be a short text to read, as in "data:text/plain,Hello". Up to this
-# many characters the URL is kept.
-_MAX_DATA_LINK = 200
+        return getattr(security, name)
+    if name in {"_PageConverter", "MarkdownConverter"}:
+        from windows_mcp.desktop import _page
 
-
-class _PageConverter(MarkdownConverter):
-    """Converts a web page to Markdown without the data of embedded files.
-
-    A page can hold an image, a video or a download as text, in a ``data:`` URL. The
-    charts of one Jupyter notebook come to hundreds of thousands of characters, which
-    no model can read.
-    """
-
-    def convert_soup(self, soup):
-        for attribute in ("src", "poster", "href"):
-            for element in soup.find_all(attrs={attribute: _DATA_URL}):
-                url = element[attribute]
-                if attribute != "href" or len(url) > _MAX_DATA_LINK:
-                    element[attribute] = _DATA_URL.sub(r"\1,...", url)
-        return super().convert_soup(soup)
+        return getattr(_page, name)
+    raise AttributeError(name)
 
 
 def markdownify(html: str) -> str:
     """Convert a web page to Markdown, leaving out the data of embedded files."""
+    from windows_mcp.desktop._page import _PageConverter
+
     return _PageConverter().convert(html)
 
 
@@ -2438,6 +2442,10 @@ class Desktop:
         return "\n".join(lines)
 
     def scrape(self, url: str) -> str:
+        import requests
+
+        from windows_mcp.infrastructure import safe_get
+
         current_url = url
         try:
             for _ in range(5):
@@ -2628,40 +2636,60 @@ class Desktop:
         reports "No active window found" and the caller is left blind.
         """
         last_error = None
+        handle = 0
         for attempt in range(self._UIA_RETRIES):
+            last_error = None
+            handle = 0
             try:
                 if windows is None:
                     windows, _ = self.get_windows()
-                active_window = self.get_foreground_window()
+                # Respect adapters that supply their own foreground control.
+                reader = self.get_foreground_window
+                if getattr(reader, "__func__", None) is Desktop._default_get_foreground_window:
+                    handle = uia.GetForegroundWindow()
+                    active_window, omitted = self._read_foreground_window(handle, windows)
+                else:
+                    active_window, omitted = reader(), False
+                if isinstance(active_window, Window):
+                    return active_window
+                if omitted:
+                    return None
                 if active_window is None:
-                    if self.get_foreground_host_window() is not None:
-                        # Left out on purpose, not a transient NULL: a retry
-                        # would only wait and find the same window.
-                        return None
                     # NULL foreground — retry, this often clears on the
                     # next pass once whatever was transitioning settles.
-                    sleep(self._UIA_RETRY_SLEEP_MS / 1000.0)
+                    if attempt + 1 < self._UIA_RETRIES:
+                        sleep(self._UIA_RETRY_SLEEP_MS / 1000.0)
                     continue
                 if active_window.ClassName == "Progman":
                     return None
                 active_window_handle = active_window.NativeWindowHandle
+                if handle and active_window_handle and active_window_handle != handle and (
+                    is_host_window(active_window_handle)
+                    or _excluded_window_process(active_window_handle)
+                ):
+                    return None
                 for window in windows:
                     if window.handle != active_window_handle:
                         continue
-                    return window
-                # In case active window is not present in the windows list
+                    # UIA can report the hosted app PID instead of the frame PID.
+                    if (handle and _same_window_process(window)) or (
+                        window.process_id == active_window.ProcessId
+                    ):
+                        return window
+                # A single UIA rectangle read keeps all six values consistent.
+                rect = active_window.BoundingRectangle
                 return Window(
                     **{
                         "name": active_window.Name,
                         "is_browser": self.is_window_browser(active_window),
                         "depth": 0,
                         "bounding_box": BoundingBox(
-                            left=active_window.BoundingRectangle.left,
-                            top=active_window.BoundingRectangle.top,
-                            right=active_window.BoundingRectangle.right,
-                            bottom=active_window.BoundingRectangle.bottom,
-                            width=active_window.BoundingRectangle.width(),
-                            height=active_window.BoundingRectangle.height(),
+                            left=rect.left,
+                            top=rect.top,
+                            right=rect.right,
+                            bottom=rect.bottom,
+                            width=rect.width(),
+                            height=rect.height(),
                         ),
                         "status": self.get_window_status(active_window),
                         "handle": active_window_handle,
@@ -2677,32 +2705,69 @@ class Desktop:
                 # Same retry policy for transient exceptions —
                 # ControlFromHandle(NULL) raises during focus transitions
                 # and the next attempt usually succeeds.
-                sleep(self._UIA_RETRY_SLEEP_MS / 1000.0)
-                continue
+                if attempt + 1 < self._UIA_RETRIES:
+                    sleep(self._UIA_RETRY_SLEEP_MS / 1000.0)
         if last_error is not None:
             logger.error(f"Error in get_active_window after {attempt + 1} attempt(s): {last_error}")
             # A browser in front that doesn't answer in time is still the window to read. If that
             # fails too, the capture says so.
-            handle = uia.GetForegroundWindow()
-            for window in windows or []:
-                if window.is_browser and window.handle == handle:
-                    return window
+            browsers = [window for window in windows or [] if window.is_browser]
+            if not handle or not browsers:
+                return None
+            if is_host_window(handle) or _excluded_window_process(handle):
+                return None
+            try:
+                owner = win32gui.GetAncestor(handle, win32con.GA_ROOTOWNER)
+            except win32gui.error:
+                owner = 0
+            for window in browsers:
+                if window.handle not in (handle, owner) or not _same_window_process(window):
+                    continue
+                if is_host_window(window.handle) or _excluded_window_process(window.handle):
+                    continue
+                return window
         return None
 
     def get_foreground_window(self) -> uia.Control | None:
         handle = uia.GetForegroundWindow()
-        # NULL handle means no window has foreground focus right now —
-        # don't pass that into ControlFromHandle, which would raise.
+        control, _ = self._read_foreground_window(handle, [])
+        if control is None or isinstance(control, Window):
+            return None
+        resolved = control.NativeWindowHandle
+        if resolved and resolved != handle and (
+            is_host_window(resolved) or _excluded_window_process(resolved)
+        ):
+            return None
+        return control
+
+    # Keep the original identity even when an adapter replaces the class method.
+    _default_get_foreground_window = get_foreground_window
+
+    def _read_foreground_window(
+        self, handle: int, windows: list[Window]
+    ) -> tuple[uia.Control | Window | None, bool]:
+        """True means deliberately omitted, not transient."""
         if not handle:
-            return None
-        if is_host_window(handle):
-            return None
-        excluded_processes = _excluded_process_names()
-        if excluded_processes:
-            process_name = _window_process_name(handle)
-            if process_name and process_name.casefold() in excluded_processes:
-                return None
-        return self.get_window_from_element_handle(handle)
+            return None, False
+        if is_host_window(handle) or _excluded_window_process(handle):
+            return None, True
+        # Reuse a listed top-level window before asking its provider again.
+        # Owned dialogs and embedded controls still need UIA parent resolution.
+        for window in windows:
+            if window.handle != handle:
+                continue
+            try:
+                if (
+                    win32gui.GetAncestor(handle, win32con.GA_ROOT) == handle
+                    and not win32gui.GetWindow(handle, win32con.GW_OWNER)
+                    and win32gui.GetClassName(handle) != "Progman"
+                    and _same_window_process(window)
+                ):
+                    return window, False
+            except win32gui.error:
+                pass
+            break
+        return self.get_window_from_element_handle(handle), False
 
     def get_foreground_host_window(self) -> int | None:
         """Return the foreground window's handle if the program that launched this server owns it.

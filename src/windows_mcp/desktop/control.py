@@ -133,6 +133,14 @@ class ControlCoordinator:
         with self._lock:
             self._listeners.append(callback)
 
+    def unsubscribe(self, callback: Callable[[dict], None]) -> None:
+        """Detach this registration. A notification in progress may still hold a copy."""
+        with self._lock:
+            for index, listener in enumerate(self._listeners):
+                if listener is callback:
+                    del self._listeners[index]
+                    break
+
     def set_health_probe(self, probe: Callable[[], bool]) -> None:
         """Require the visual indicator to stay alive during AI control."""
         self._health_probe = probe

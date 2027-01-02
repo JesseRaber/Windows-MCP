@@ -403,6 +403,9 @@ async def test_overlay_callback_never_waits_on_hook_thread(monkeypatch):
         fail_count = 0
         sync_visible = True
 
+        def unsubscribe(self, callback):
+            self.listeners.remove(callback)
+
         def start(self):
             self.state = "user"
 
@@ -458,8 +461,8 @@ async def test_overlay_callback_never_waits_on_hook_thread(monkeypatch):
     )
 
     mcp = wm._build_mcp()
-    callback = controller.listeners[0]
     async with mcp._lifespan(mcp):
+        callback = controller.listeners[0]
         assert controller.health_probe is control_overlay.is_healthy
         # begin_call runs on the server loop and must wait for the indicator.
         start = time.monotonic()
@@ -510,6 +513,16 @@ async def test_overlay_callback_never_waits_on_hook_thread(monkeypatch):
         controller.sync_visible = True
         callback({"state": "ai"})
         assert controller.fail_count == 1
+
+    assert callback not in controller.listeners
+    old_listeners = list(controller.listeners)
+    # A copied listener from an earlier notification cannot affect a restart.
+    async with mcp._lifespan(mcp):
+        callback({"state": "ai"})
+        assert controller.fail_count == 1
+        (current,) = [fn for fn in controller.listeners if fn not in old_listeners]
+        current({"state": "ai"})
+        assert controller.fail_count == 2
 
 
 @pytest.mark.asyncio

@@ -44,11 +44,17 @@ def _fake_process(pid, started):
 def launch_chain(monkeypatch):
     """Enable the host exclusion and give the server a known launch chain."""
     monkeypatch.setenv("WINDOWS_MCP_EXCLUDE_HOST_PROCESS", "1")
+    monkeypatch.setattr(host_process, "_parent_pid", Mock(side_effect=OSError()))
     started = dict(CHAIN)
+
+    chain = [_fake_process(20, 6.0)] + [_fake_process(p, s) for p, s in CHAIN]
+    for index, child in enumerate(chain):
+        child.is_running = lambda: True
+        child.parent = lambda i=index: chain[i + 1] if i + 1 < len(chain) else None
 
     def process(pid=None):
         if pid is None:
-            return SimpleNamespace(parents=lambda: [_fake_process(p, s) for p, s in CHAIN])
+            return chain[0]
         if pid not in started:
             raise ProcessLookupError(pid)
         return _fake_process(pid, started[pid])
@@ -522,3 +528,95 @@ def test_wait_for_explains_a_focused_host_window():
     assert detail == (
         "active window was not listed: it belongs to the program that launched this server"
     )
+
+
+def test_direct_queries_stop_before_shell(monkeypatch):
+    processes = {20: 8.0, 19: 7.0, 18: 6.0}
+    lookup = Mock(side_effect=lambda child: {20: 19, 19: 18, 18: SHELL_PID}[child.pid])
+    monkeypatch.setattr(host_process, "_parent_pid", lookup)
+    monkeypatch.setattr(
+        host_process.psutil, "Process", lambda pid=20: _fake_process(pid, processes[pid])
+    )
+    monkeypatch.setattr(host_process, "_shell_process_id", lambda: SHELL_PID)
+    host_process.host_processes.cache_clear()
+    try:
+        assert host_process.host_processes() == {19: 7.0, 18: 6.0}
+        assert host_process.host_processes() == {19: 7.0, 18: 6.0}
+        assert [call.args[0].pid for call in lookup.call_args_list] == [20, 19, 18]
+    finally:
+        host_process.host_processes.cache_clear()
+
+
+@pytest.mark.parametrize("end", ["reused", "gone", "cycle", "inaccessible"])
+def test_ancestry_stops_at_invalid_parent_without_losing_known_hosts(monkeypatch, end):
+    def process(pid=20):
+        if pid == 18:
+            if end == "gone":
+                raise host_process.psutil.NoSuchProcess(pid)
+            if end == "inaccessible":
+                raise host_process.psutil.AccessDenied(pid)
+        return _fake_process(pid, 9.0 if pid == 18 else 7.0)
+
+    pids = {20: 19, 19: 20 if end == "cycle" else 18}
+    monkeypatch.setattr(host_process, "_parent_pid", lambda child: pids[child.pid])
+    monkeypatch.setattr(host_process.psutil, "Process", process)
+    monkeypatch.setattr(host_process, "_shell_process_id", lambda: 0)
+    host_process.host_processes.cache_clear()
+    try:
+        assert host_process.host_processes() == {19: 7.0}
+    finally:
+        host_process.host_processes.cache_clear()
+
+
+@pytest.mark.parametrize("error", [OSError(), AttributeError(), host_process.win32api.error()])
+def test_native_query_unavailable_keeps_original_lookup(launch_chain, monkeypatch, error):
+    monkeypatch.setattr(host_process, "_parent_pid", Mock(side_effect=error))
+    assert host_process.host_processes() == {11: 1.0, 12: 2.0, 13: 3.0}
+
+
+def test_live_parent_matches_public_api():
+    child = host_process.psutil.Process()
+    assert host_process._parent_pid(child) == child.ppid()
+
+
+@pytest.mark.parametrize("failure", ["status", "size", "identity", "reused"])
+def test_reject_bad_native_results_and_close_handle(monkeypatch, failure):
+    import ctypes
+    from unittest.mock import MagicMock
+
+    handle = MagicMock()
+    handle.__int__.return_value = 42
+    monkeypatch.setattr(host_process.win32api, "OpenProcess", lambda *args: handle)
+    child = SimpleNamespace(pid=42, is_running=lambda: failure != "reused")
+
+    def query(handle, kind, buffer, size, returned):
+        buffer._obj.pid = 43 if failure == "identity" else 42
+        buffer._obj.parent_pid = 10
+        returned._obj.value = 0 if failure == "size" else size
+        return -1 if failure == "status" else 0
+
+    monkeypatch.setattr(
+        ctypes, "WinDLL", lambda name: SimpleNamespace(NtQueryInformationProcess=query)
+    )
+    with pytest.raises((OSError, host_process.psutil.NoSuchProcess)):
+        host_process._parent_pid(child)
+    handle.Close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_denied_intermediate_query_does_not_walk_past_shell(monkeypatch, running):
+    child = SimpleNamespace(pid=20, create_time=lambda: 8.0)
+    middle = SimpleNamespace(
+        pid=19,
+        create_time=lambda: 7.0,
+        is_running=lambda: running,
+        parent=Mock(return_value=_fake_process(SHELL_PID, 6.0)),
+        parents=Mock(side_effect=AssertionError("full chain")),
+    )
+    monkeypatch.setattr(host_process.psutil, "Process", lambda pid: {19: middle}[pid])
+    monkeypatch.setattr(
+        host_process, "_parent_pid", Mock(side_effect=[19, host_process.win32api.error()])
+    )
+    assert list(host_process._launchers(child, SHELL_PID)) == [middle]
+    assert middle.parent.call_count == int(running)
+    middle.parents.assert_not_called()

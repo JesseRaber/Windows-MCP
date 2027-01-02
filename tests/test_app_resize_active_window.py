@@ -50,7 +50,9 @@ def desktop(monkeypatch):
     desktop.desktop_state = None
     desktop.get_state = Mock(side_effect=AssertionError("get_state walks the UI tree"))
     desktop.get_windows = Mock(return_value=([NOTEPAD, OUTLOOK], {100, 200}))
-    desktop.foreground = SimpleNamespace(ClassName="Window", NativeWindowHandle=NOTEPAD.handle)
+    desktop.foreground = SimpleNamespace(
+        ClassName="Window", NativeWindowHandle=NOTEPAD.handle, ProcessId=NOTEPAD.process_id
+    )
     desktop.get_foreground_window = lambda: desktop.foreground
     desktop.moved = []
     desktop.move_allowed = True
@@ -88,6 +90,7 @@ def desktop(monkeypatch):
 def test_resize_without_name_resizes_the_foreground_window(desktop, last_capture):
     desktop.desktop_state = last_capture
     desktop.foreground.NativeWindowHandle = OUTLOOK.handle
+    desktop.foreground.ProcessId = OUTLOOK.process_id
 
     assert desktop.resize_app(size=(640, 480)) == (
         "Inbox - Outlook resized to 640x480 at 100,100.",

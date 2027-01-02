@@ -23,6 +23,8 @@ from collections.abc import Iterable, Mapping
 from functools import lru_cache
 
 import psutil
+import win32api
+import win32con
 import win32process
 
 logger = logging.getLogger(__name__)
@@ -80,6 +82,73 @@ def _shell_process_id() -> int:
         return 0
 
 
+class _ProcessBasicInformation(ctypes.Structure):
+    _fields_ = [
+        ("exit_status", ctypes.c_long),
+        ("peb", ctypes.c_void_p),
+        ("affinity", ctypes.c_size_t),
+        ("priority", ctypes.c_long),
+        ("pid", ctypes.c_size_t),
+        ("parent_pid", ctypes.c_size_t),
+    ]
+
+
+def _parent_pid(child: psutil.Process) -> int:
+    """Query just this process. Windows psutil.ppid() enumerates every process."""
+    query = ctypes.WinDLL("ntdll").NtQueryInformationProcess
+    query.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(_ProcessBasicInformation),
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    query.restype = ctypes.c_long
+    info = _ProcessBasicInformation()
+    size = ctypes.sizeof(info)
+    returned = ctypes.c_ulong()
+    handle = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, child.pid)
+    try:
+        status = query(int(handle), 0, ctypes.byref(info), size, ctypes.byref(returned))
+        if status != 0 or returned.value != size or info.pid != child.pid:
+            raise OSError("Unexpected ProcessBasicInformation result")
+        # The child may have exited and its PID been reassigned before OpenProcess.
+        if not child.is_running():
+            raise psutil.NoSuchProcess(child.pid)
+        return info.parent_pid
+    finally:
+        handle.Close()
+
+
+def _launchers(server: psutil.Process, shell_pid: int) -> Iterable[psutil.Process]:
+    """Stop before the shell and avoid scanning the system at every hop."""
+    child = server
+    seen = {server.pid}
+    while True:
+        parent = None
+        try:
+            pid = _parent_pid(child)
+        except (AttributeError, OSError, win32api.error) as error:
+            # A single launcher may be inaccessible. Process.parent checks
+            # creation times and lets us resume direct queries at the next hop.
+            if not child.is_running():
+                return
+            logger.debug("Falling back to a single parent lookup: %s", error)
+            parent = child.parent()
+            if parent is None or not child.is_running():
+                return
+            pid = parent.pid
+        if not pid or pid == shell_pid or pid in seen:
+            return
+        if parent is None:
+            parent = psutil.Process(pid)
+            if parent.create_time() > child.create_time():
+                return
+        seen.add(pid)
+        yield parent
+        child = parent
+
+
 @lru_cache(maxsize=1)
 def host_processes() -> dict[int, float]:
     """Return the processes that launched this server, as ``{pid: creation time}``.
@@ -98,7 +167,7 @@ def host_processes() -> dict[int, float]:
     shell_pid = _shell_process_id()
     hosts: dict[int, float] = {}
     try:
-        for parent in psutil.Process().parents():
+        for parent in _launchers(psutil.Process(), shell_pid):
             if parent.pid == shell_pid:
                 break
             hosts[parent.pid] = parent.create_time()

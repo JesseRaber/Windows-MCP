@@ -1285,3 +1285,45 @@ class TestProcessExclusion:
 
         assert traversed == [200]
         assert tree_instance.element_budget.count == 1
+
+
+@pytest.mark.parametrize("combo", [False, True])
+def test_live_metadata_timeout_ends_walk(tree_instance, monkeypatch, combo):
+    from unittest.mock import PropertyMock
+
+    stalled = COMError(-2147023436, "test", (None, None, None, 0, None))
+    node = MagicMock(spec=ComboBoxControl if combo else EditControl)
+    node.CachedIsOffscreen = False
+    node.CachedControlTypeName = "ComboBoxControl" if combo else "EditControl"
+    node.CachedIsControlElement = node.CachedIsEnabled = True
+    node.CachedBoundingRectangle = Rect(10, 10, 210, 50)
+    node.CachedIsKeyboardFocusable = node.CachedHasKeyboardFocus = True
+    node.CachedIsPassword = False
+    node.CachedName = "Field"
+    node.CachedLocalizedControlType = "combo box" if combo else "edit"
+    node.CachedAcceleratorKey = node.CachedHelpText = ""
+    node.GetCachedPropertyValue.side_effect = {
+        PropertyId.LegacyIAccessibleRoleProperty: 46 if combo else 42,
+        PropertyId.LegacyIAccessibleValueProperty: "Test",
+    }.get
+    monkeypatch.setattr("windows_mcp.tree.service.AccessibleRoleNames", {46: "ComboBox", 42: "Text"})
+    monkeypatch.setattr(
+        "windows_mcp.tree.service.CachedControlHelper.get_cached_children", lambda *args: []
+    )
+    if combo:
+        item = MagicMock()
+        read = PropertyMock(side_effect=stalled)
+        type(item).Name = read
+        monkeypatch.setattr(
+            "windows_mcp.tree.service.Control.CreateControlsFromRawElementArray", lambda raw: [item]
+        )
+    else:
+        read = node.GetAllWordBoundingBoxes
+        read.side_effect = stalled
+    with pytest.raises(COMError) as raised:
+        tree_instance.tree_traversal(
+            node, Rect(0, 0, 500, 100), "Editor", False, [], [], [], []
+        )
+    assert raised.value is stalled
+    read.assert_called_once()
+    node.GetPattern.assert_not_called()

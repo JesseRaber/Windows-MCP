@@ -1,11 +1,11 @@
 """Infrastructure layer — cross-cutting concerns: auth, security, analytics, config, oauth."""
 
+from typing import TYPE_CHECKING
+
 from windows_mcp.infrastructure.auth import AuthKeyMiddleware, OAuthOnlyMiddleware, is_loopback_host
-from windows_mcp.infrastructure.security import (
+from windows_mcp.infrastructure.allowlist import (
     IPAllowlistMiddleware,
     parse_ip_allowlist,
-    safe_get,
-    validate_url,
 )
 from windows_mcp.infrastructure.thread_affinity import (
     UIAWorkerBusyError,
@@ -37,6 +37,19 @@ from windows_mcp.infrastructure.oauth import (
     validate_oauth_token,
 )
 from windows_mcp.infrastructure.eventloop import install_selfpipe_guard
+
+if TYPE_CHECKING:
+    from windows_mcp.infrastructure.security import safe_get, validate_url
+
+
+def __getattr__(name: str):
+    # Serving stdio or filtering inbound clients needs no outbound HTTP stack.
+    if name in {"safe_get", "validate_url"}:
+        from windows_mcp.infrastructure import security
+
+        return getattr(security, name)
+    raise AttributeError(name)
+
 
 __all__ = [
     "AuthKeyMiddleware",

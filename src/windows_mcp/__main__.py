@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from windows_mcp.config import enable_debug, is_debug
 from windows_mcp.infrastructure.config import (
     ControlConfig,
@@ -337,11 +337,11 @@ def _start_watchdog(desktop):
         return None
 
 
-def _build_mcp() -> FastMCP:
+def _build_mcp(*, explicit_tools: list[str] | None = None) -> FastMCP:
     """Create the MCP server instance."""
     global _mcp, _control_notifier
 
-    if _mcp is not None:
+    if _mcp is not None and not explicit_tools:
         return _mcp
 
     try:
@@ -357,10 +357,9 @@ def _build_mcp() -> FastMCP:
 
     controller = get_controller()
     notifier = ControlNotifier(controller)
-    _control_notifier = notifier
     control_loop: asyncio.AbstractEventLoop | None = None
     indicator_updates: set[asyncio.Task] = set()
-    shutting_down = False
+    shutting_down = True
     server_epoch = 0
     # Serialize lifespan transitions with fail-open actions from indicator workers.
     transition_lock = threading.Lock()
@@ -403,8 +402,8 @@ def _build_mcp() -> FastMCP:
         else:
             controller._fail_open()
 
-    def show_control_state(status: dict) -> None:
-        if shutting_down:
+    def show_control_state(status: dict, update_epoch: int) -> None:
+        if shutting_down or update_epoch != server_epoch:
             return
         if threading.current_thread() is controller._thread or not (
             status["state"] == "ai" and controller.visible_ack_required()
@@ -413,7 +412,6 @@ def _build_mcp() -> FastMCP:
             # A capture may hold the overlay lock for an unbounded backend call;
             # only a new MCP lease may wait for the visible AI acknowledgement.
             # Other state transitions must not block the MCP event loop.
-            update_epoch = server_epoch
             try:
                 loop = control_loop
                 if loop is None or loop.is_closed():
@@ -444,9 +442,7 @@ def _build_mcp() -> FastMCP:
                 logger.exception("Could not schedule AI control indicator update")
         else:
             # begin_call waits for the visible AI indicator before any tool runs.
-            apply_control_state(status, server_epoch, control_overlay.instance_epoch())
-
-    controller.subscribe(show_control_state)
+            apply_control_state(status, update_epoch, control_overlay.instance_epoch())
 
     async def settle_indicator_updates() -> None:
         try:
@@ -474,22 +470,8 @@ def _build_mcp() -> FastMCP:
             control_overlay.set_consent(False)
 
     @asynccontextmanager
-    async def lifespan(app: FastMCP):
-        """Runs initialization code before the server starts and cleanup code after it shuts down."""
-        global desktop, watchdog, analytics, screen_size
+    async def control_lifespan():
         nonlocal control_loop, shutting_down, server_epoch
-        control_loop = asyncio.get_running_loop()
-        with transition_lock:
-            server_epoch += 1
-            shutting_down = False
-
-        if os.getenv("ANONYMIZED_TELEMETRY", "true").lower() != "false":
-            analytics = PostHogAnalytics()
-        desktop = Desktop()
-        screen_size = desktop.get_screen_size()
-
-        watchdog = _start_watchdog(desktop)
-
         # Set thresholds before installing input hooks; invalid TOML was rejected at load.
         controller.mouse_takeover_units = _control_config.mouse_takeover_units
         controller.mouse_takeover_pixels = _control_config.mouse_takeover_pixels
@@ -498,6 +480,25 @@ def _build_mcp() -> FastMCP:
         controller.idle_timeout_seconds = _control_config.idle_timeout_seconds
         controller.consent_countdown_seconds = _control_config.consent_countdown_seconds
 
+        control_loop = asyncio.get_running_loop()
+        with transition_lock:
+            server_epoch += 1
+            shutting_down = False
+
+        # Only a running server may handle events from the shared controller.
+        # A notification already in flight must retain its original lifespan.
+        epoch = server_epoch
+
+        def on_state(status: dict) -> None:
+            show_control_state(status, epoch)
+
+        try:
+            controller.subscribe(on_state)
+        except BaseException:
+            with transition_lock:
+                shutting_down = True
+            controller.unsubscribe(on_state)
+            raise
         try:
             if controller.enabled:
                 control_overlay.start()
@@ -516,30 +517,55 @@ def _build_mcp() -> FastMCP:
                 finally:
                     with transition_lock:
                         shutting_down = True
+                    controller.unsubscribe(on_state)
                     try:
                         if controller.enabled:
                             control_overlay.stop()
                     finally:
-                        try:
-                            await settle_indicator_updates()
-                        finally:
-                            logger.debug("Shutting down: stopping watchdog and analytics")
-                            if watchdog:
-                                watchdog.stop()
-                            if analytics:
-                                await analytics.close()
-                            control_loop = None
+                        await settle_indicator_updates()
 
-    _mcp = FastMCP(name="windows-mcp", instructions=instructions, lifespan=lifespan)
+    @asynccontextmanager
+    async def lifespan(app: FastMCP):
+        """Unwind acquired resources even if startup or a later cleanup fails."""
+        global desktop, watchdog, analytics, screen_size
+        nonlocal control_loop
+        desktop = screen_size = watchdog = analytics = None
+        try:
+            async with AsyncExitStack() as resources:
+                if os.getenv("ANONYMIZED_TELEMETRY", "true").lower() != "false":
+                    analytics = PostHogAnalytics()
+                    resources.push_async_callback(analytics.close)
+                new_desktop = Desktop()
+                size = new_desktop.get_screen_size()
+                watchdog = _start_watchdog(new_desktop)
+                if watchdog is not None:
+                    resources.callback(watchdog.stop)
+                async with control_lifespan():
+                    desktop, screen_size = new_desktop, size
+                    yield
+        finally:
+            control_loop = None
+            watchdog = analytics = None
+
+    server = FastMCP(name="windows-mcp", instructions=instructions, lifespan=lifespan)
     if (audit_path := audit_log_path()) is not None:
         # Outermost, so calls refused by the control gate are recorded too.
-        _mcp.add_middleware(AuditLogMiddleware(audit_path))
+        server.add_middleware(AuditLogMiddleware(audit_path))
     skills_root = Path(__file__).parent / "skills"
     if skills_root.is_dir():
-        _mcp.add_provider(SkillsDirectoryProvider(skills_root))
-    _mcp.add_middleware(ControlToolGate(controller, notifier, ask_consent=ask_consent))
-    register_all(_mcp, get_desktop=_get_desktop, get_analytics=_get_analytics)
-    return _mcp
+        server.add_provider(SkillsDirectoryProvider(skills_root))
+    server.add_middleware(ControlToolGate(controller, notifier, ask_consent=ask_consent))
+    register_all(
+        server,
+        get_desktop=_get_desktop,
+        get_analytics=_get_analytics,
+        explicit_tools=explicit_tools,
+    )
+    # The full builder can be reused for OAuth setup. A selective registry
+    # belongs only to this invocation and must not narrow the next one.
+    _control_notifier = notifier
+    _mcp = None if explicit_tools else server
+    return server
 
 
 def __getattr__(name: str):
@@ -624,6 +650,7 @@ def _apply_tool_filter(
     raises ``click.ClickException`` instead of being skipped, which would leave
     an excluded tool enabled or drop a requested one.
     """
+    global _mcp
     provider = mcp.local_provider
     registered = {
         component.name for key, component in provider._components.items() if key.startswith("tool:")
@@ -641,7 +668,12 @@ def _apply_tool_filter(
         disabled = registered - {by_name[t.lower()] for t in explicit_tools}
     else:
         disabled = {by_name[t.lower()] for t in requested}
-    for name in disabled - {"ControlStatus"}:
+    disabled.discard("ControlStatus")
+    # Invalidate before mutating a cached full server, including exclude-only
+    # configurations and a provider error partway through removal.
+    if disabled and mcp is _mcp:
+        _mcp = None
+    for name in disabled:
         # Through FastMCP and not by hand: it looks up a call in another index than the list (#901).
         provider.remove_tool(name)
     logger.debug("Tool filter applied: explicit=%s exclude=%s", explicit_tools, exclude_tools)
@@ -665,7 +697,11 @@ def _run_server(
     oauth_resource_metadata_url: str | None = None,
     oauth_public_paths: tuple[str, ...] | None = None,
 ) -> None:
-    mcp = _build_mcp()
+    # Keep the final registry filter authoritative, including on a pre-built server.
+    if transport == Transport.STDIO.value and explicit_tools:
+        mcp = _build_mcp(explicit_tools=explicit_tools)
+    else:
+        mcp = _build_mcp()
     from windows_mcp.tree import host_process
 
     # Only a stdio server is started by its client: the client's windows are kept out of

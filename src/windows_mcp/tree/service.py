@@ -153,6 +153,8 @@ class Tree:
                 metadata=metadata,
             )
         except Exception as e:
+            if is_timeout_exception(e):
+                raise
             logger.debug(f"Failed to get DOM scroll pattern: {e}")
             return None
 
@@ -683,8 +685,9 @@ class Tree:
                                     element=scroll_node,
                                 ))
                                 semantic_added = True
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        if is_timeout_exception(error):
+                            raise
 
             # Interactive and Informative checks
             # Pre-calculate common properties
@@ -835,8 +838,9 @@ class Tree:
                                         for word,boxes in words:
                                             for box in boxes:
                                                 word_elements.append((word,box))
-                                except Exception:
-                                    pass
+                                except Exception as error:
+                                    if is_timeout_exception(error):
+                                        raise
 
                                 # Selection state, reported only when there is a real (non-empty)
                                 # selection — a bare caret is the resting state of every focused
@@ -860,8 +864,9 @@ class Tree:
                                                     ) == 0
                                                     if starts_at_doc_start and ends_at_doc_end:
                                                         metadata['all_selected'] = True
-                                    except Exception:
-                                        pass
+                                    except Exception as error:
+                                        if is_timeout_exception(error):
+                                            raise
 
                             if isinstance(node,ComboBoxControl):
                                 try:
@@ -900,11 +905,12 @@ class Tree:
                                     try:
                                         selection_raw = node.GetCachedPropertyValue(PropertyId.SelectionSelectionProperty)
                                         selected_items = Control.CreateControlsFromRawElementArray(selection_raw)
-                                        selected_names = [item.Name for item in selected_items if item.Name]
+                                        selected_names = [label for item in selected_items if (label := item.Name)]
                                         if selected_names:
                                             metadata['selection'] = selected_names
-                                    except Exception:
-                                        pass
+                                    except Exception as error:
+                                        if is_timeout_exception(error):
+                                            raise
 
                             if isinstance(node, SliderControl):
                                 try:

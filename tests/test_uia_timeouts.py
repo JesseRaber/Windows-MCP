@@ -301,7 +301,9 @@ def test_active_window_stops_retrying_on_timeout():
         get_windows=lambda: ([], set()),
         get_foreground_window=foreground,
     )
-    assert Desktop.get_active_window(fake, windows=[]) is None
+    with mock.patch("windows_mcp.desktop.service.uia.GetForegroundWindow") as read:
+        assert Desktop.get_active_window(fake, windows=[]) is None
+        read.assert_not_called()
     assert len(calls) == 1
 
 
@@ -318,7 +320,9 @@ def test_active_window_still_retries_transient_errors():
         get_windows=lambda: ([], set()),
         get_foreground_window=foreground,
     )
-    assert Desktop.get_active_window(fake, windows=[]) is None
+    with mock.patch("windows_mcp.desktop.service.uia.GetForegroundWindow") as read:
+        assert Desktop.get_active_window(fake, windows=[]) is None
+        read.assert_not_called()
     assert len(calls) == 3
 
 

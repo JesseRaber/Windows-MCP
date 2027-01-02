@@ -203,7 +203,10 @@ class CachedControlHelper:
             cache_request: Optional custom cache request. If None, uses tree traversal cache.
         
         Returns:
-            A control with cached properties, or the original control if caching fails
+            A control with cached properties, or the original control on non-timeout failures.
+
+        Raises:
+            A UI Automation timeout so the walker can skip the stalled window.
         """
         if cache_request is None:
             cache_request = CacheRequestFactory.create_tree_traversal_cache()
@@ -213,6 +216,8 @@ class CachedControlHelper:
             cached_node._is_cached = True
             return cached_node
         except Exception as e:
+            if is_timeout_exception(e):
+                raise
             logger.debug(f"Failed to build cached control: {e}")
             return node
     

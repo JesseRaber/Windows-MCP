@@ -44,7 +44,7 @@ class Screen:
         desktop.get_cursor_location = lambda: (0, 0)
         desktop.get_controls_handles = lambda: list(self.stack)
         desktop.get_foreground_host_window = lambda: None
-        desktop.get_foreground_window = self.foreground
+        desktop._read_foreground_window = lambda handle, windows: (self.foreground(), False)
         desktop._read_window = self.read_window
         fakes = {
             "get_current_desktop": lambda: {"name": "Desktop 1"},
@@ -89,7 +89,7 @@ class Screen:
             status=Status.NORMAL,
             bounding_box=box,
             handle=handle,
-            process_id=1,
+            process_id=4000 + handle,
         )
 
     def foreground(self):

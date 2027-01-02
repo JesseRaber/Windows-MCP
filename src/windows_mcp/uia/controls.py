@@ -25,6 +25,7 @@ import ctypes.wintypes
 import comtypes
 from _ctypes import COMError
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+from .exceptions import is_timeout_exception
 from .enums import *
 from .core import *
 from .core import _AutomationClient, _get_system_dpi
@@ -1174,8 +1175,11 @@ class Control:
                 subPattern = CreatePattern(patternId, pattern)
                 self._supportedPatterns[patternId] = subPattern
                 return subPattern
-        except comtypes.COMError:
-            pass
+        except comtypes.COMError as error:
+            # A stalled provider must not look like an unsupported pattern
+            # on every remaining container in the same window.
+            if is_timeout_exception(error):
+                raise
 
     def GetPatternAs(self, patternId: int, riid):
         """
